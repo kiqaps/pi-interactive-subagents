@@ -2,13 +2,16 @@ import { execSync, execFile, execFileSync, spawnSync } from "node:child_process"
 import { promisify } from "node:util";
 import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, isAbsolute } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createRequire } from "node:module";
 
 const execFileAsync = promisify(execFile);
 
-export type MuxBackend = "cmux" | "tmux" | "zellij" | "wezterm";
+export type MuxBackend = "cmux" | "tmux" | "zellij" | "wezterm" | "interactive-shell";
 
 const commandAvailability = new Map<string, boolean>();
+const require = createRequire(import.meta.url);
 
 function hasCommand(command: string): boolean {
   if (commandAvailability.has(command)) {
@@ -42,8 +45,18 @@ function hasCommand(command: string): boolean {
 }
 
 function muxPreference(): MuxBackend | null {
-  const pref = (process.env.PI_SUBAGENT_MUX ?? "").trim().toLowerCase();
-  if (pref === "cmux" || pref === "tmux" || pref === "zellij" || pref === "wezterm") return pref;
+  const pref = (process.env.PI_SUBAGENT_BACKEND ?? process.env.PI_SUBAGENT_MUX ?? "").trim().toLowerCase();
+  if (
+    pref === "cmux" ||
+    pref === "tmux" ||
+    pref === "zellij" ||
+    pref === "wezterm" ||
+    pref === "interactive-shell" ||
+    pref === "interactive_shell" ||
+    pref === "pty"
+  ) {
+    return pref === "interactive_shell" || pref === "pty" ? "interactive-shell" : pref;
+  }
   return null;
 }
 
@@ -61,6 +74,55 @@ function isZellijRuntimeAvailable(): boolean {
 
 function isWezTermRuntimeAvailable(): boolean {
   return !!process.env.WEZTERM_UNIX_SOCKET && hasCommand("wezterm");
+}
+
+function resolveInteractiveShellPtyModuleUrl(): string | null {
+  const explicit = process.env.PI_INTERACTIVE_SHELL_PTY_MODULE?.trim();
+  if (explicit) {
+    if (explicit.startsWith("file:") || explicit.startsWith("node:") || explicit.startsWith("data:")) {
+      return explicit;
+    }
+    return isAbsolute(explicit) ? pathToFileURL(explicit).href : explicit;
+  }
+
+  try {
+    return pathToFileURL(require.resolve("pi-interactive-shell/pty-session.ts")).href;
+  } catch {}
+
+  const sibling = new URL("../../../pi-interactive-shell/pty-session.ts", import.meta.url);
+  if (existsSync(fileURLToPathSafe(sibling))) return sibling.href;
+
+  return null;
+}
+
+function fileURLToPathSafe(url: URL): string {
+  return url.protocol === "file:" ? fileURLToPath(url) : url.href;
+}
+
+function isInteractiveShellRuntimeAvailable(): boolean {
+  const pref = muxPreference();
+  if (pref === "interactive-shell") return true;
+
+  const moduleUrl = resolveInteractiveShellPtyModuleUrl();
+  if (!moduleUrl) return false;
+
+  // Avoid auto-selecting a source checkout that has not installed pi-interactive-shell's
+  // PTY dependencies. Forced selection still tries to import and reports the real error.
+  if (moduleUrl.startsWith("file:") && moduleUrl.includes("/pi-interactive-shell/")) {
+    const modulePath = fileURLToPathSafe(new URL(moduleUrl));
+    const packageDir = modulePath.slice(0, modulePath.indexOf("/pi-interactive-shell/") + "/pi-interactive-shell".length);
+    try {
+      require.resolve("zigpty", { paths: [packageDir] });
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export function isInteractiveShellAvailable(): boolean {
+  return isInteractiveShellRuntimeAvailable();
 }
 
 export function isCmuxAvailable(): boolean {
@@ -85,11 +147,13 @@ export function getMuxBackend(): MuxBackend | null {
   if (pref === "tmux") return isTmuxRuntimeAvailable() ? "tmux" : null;
   if (pref === "zellij") return isZellijRuntimeAvailable() ? "zellij" : null;
   if (pref === "wezterm") return isWezTermRuntimeAvailable() ? "wezterm" : null;
+  if (pref === "interactive-shell") return isInteractiveShellRuntimeAvailable() ? "interactive-shell" : null;
 
   if (isCmuxRuntimeAvailable()) return "cmux";
   if (isTmuxRuntimeAvailable()) return "tmux";
   if (isZellijRuntimeAvailable()) return "zellij";
   if (isWezTermRuntimeAvailable()) return "wezterm";
+  if (isInteractiveShellRuntimeAvailable()) return "interactive-shell";
   return null;
 }
 
@@ -111,13 +175,16 @@ export function muxSetupHint(): string {
   if (pref === "wezterm") {
     return "Start pi inside WezTerm.";
   }
-  return "Start pi inside cmux (`cmux pi`), tmux (`tmux new -A -s pi 'pi'`), zellij (`zellij --session pi`, then run `pi`), or WezTerm.";
+  if (pref === "interactive-shell") {
+    return "Install pi-interactive-shell and its PTY dependencies, or set PI_INTERACTIVE_SHELL_PTY_MODULE to its pty-session.ts.";
+  }
+  return "Start pi inside cmux (`cmux pi`), tmux (`tmux new -A -s pi 'pi'`), zellij (`zellij --session pi`, then run `pi`), or WezTerm; alternatively install pi-interactive-shell and set PI_SUBAGENT_BACKEND=interactive-shell.";
 }
 
 function requireMuxBackend(): MuxBackend {
   const backend = getMuxBackend();
   if (!backend) {
-    throw new Error(`No supported terminal multiplexer found. ${muxSetupHint()}`);
+    throw new Error(`No supported terminal backend found. ${muxSetupHint()}`);
   }
   return backend;
 }
@@ -146,6 +213,84 @@ function tailLines(text: string, lines: number): string {
   const split = text.split("\n");
   if (split.length <= lines) return text;
   return split.slice(-lines).join("\n");
+}
+
+type InteractiveShellPtySession = {
+  write(data: string): void;
+  dispose(): void;
+  exited?: boolean;
+  getTailLines(options: { lines: number; ansi?: boolean; maxChars?: number }): { lines: string[] };
+  getLogSlice?(options: { offset?: number; limit?: number; stripAnsi?: boolean }): { slice: string };
+  getViewportLines?(options?: { ansi?: boolean }): string[];
+};
+
+type InteractiveShellPtyCtor = new (
+  options: {
+    command: string;
+    cwd?: string;
+    cols?: number;
+    rows?: number;
+    scrollback?: number;
+    ansiReemit?: boolean;
+  },
+  events?: { onExit?: (exitCode: number, signal?: number) => void },
+) => InteractiveShellPtySession;
+
+const interactiveShellSessions = new Map<string, InteractiveShellPtySession>();
+let interactiveShellPtyCtorPromise: Promise<InteractiveShellPtyCtor> | null = null;
+
+function isInteractiveShellSurface(surface: string): boolean {
+  return surface.startsWith("pty:");
+}
+
+async function loadInteractiveShellPtyCtor(): Promise<InteractiveShellPtyCtor> {
+  if (!interactiveShellPtyCtorPromise) {
+    interactiveShellPtyCtorPromise = (async () => {
+      const moduleUrl = resolveInteractiveShellPtyModuleUrl();
+      if (!moduleUrl) {
+        throw new Error("pi-interactive-shell pty-session module not found");
+      }
+      const mod = await import(moduleUrl);
+      const ctor = (mod as { PtyTerminalSession?: InteractiveShellPtyCtor }).PtyTerminalSession;
+      if (!ctor) {
+        throw new Error(`pi-interactive-shell module did not export PtyTerminalSession: ${moduleUrl}`);
+      }
+      return ctor;
+    })();
+  }
+  return interactiveShellPtyCtorPromise;
+}
+
+function getInteractiveShellSession(surface: string): InteractiveShellPtySession {
+  const session = interactiveShellSessions.get(surface);
+  if (!session) throw new Error(`No interactive-shell session for surface ${surface}`);
+  return session;
+}
+
+function interactiveShellCommand(): string {
+  if (process.platform === "win32") return process.env.COMSPEC || "cmd.exe";
+  const shell = process.env.SHELL || "/bin/bash";
+  return `${shellEscape(shell)} -i`;
+}
+
+async function createInteractiveShellSurface(name: string): Promise<string> {
+  const PtyTerminalSession = await loadInteractiveShellPtyCtor();
+  const id = `pty:${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
+  const session = new PtyTerminalSession({
+    command: interactiveShellCommand(),
+    cwd: process.cwd(),
+    cols: envPositiveInteger("PI_SUBAGENT_PTY_COLUMNS", 120),
+    rows: envPositiveInteger("PI_SUBAGENT_PTY_ROWS", 40),
+    scrollback: envPositiveInteger("PI_SUBAGENT_PTY_SCROLLBACK", 5000),
+    ansiReemit: false,
+  }, {
+    onExit() {
+      interactiveShellSessions.delete(id);
+    },
+  });
+  interactiveShellSessions.set(id, session);
+  void name;
+  return id;
 }
 
 function zellijPaneId(surface: string): string {
@@ -754,6 +899,10 @@ function createCmuxSplitSurface(
 export function createSurface(name: string): string {
   const backend = getMuxBackend();
 
+  if (backend === "interactive-shell") {
+    throw new Error("interactive-shell backend requires createSurfaceAsync()");
+  }
+
   if (backend === "cmux" && cmuxSubagentPane) {
     // Verify the pane still exists before adding a tab to it
     try {
@@ -780,6 +929,14 @@ export function createSurface(name: string): string {
   // See https://github.com/HazAT/pi-interactive-subagents/issues/12
   const fromSurface = backend === "tmux" ? process.env.TMUX_PANE : undefined;
   return createSurfaceSplit(name, "right", fromSurface);
+}
+
+export async function createSurfaceAsync(name: string): Promise<string> {
+  const backend = getMuxBackend();
+  if (backend === "interactive-shell") {
+    return createInteractiveShellSurface(name);
+  }
+  return createSurface(name);
 }
 
 /**
@@ -818,6 +975,10 @@ export function createSurfaceSplit(
   fromSurface?: string,
 ): string {
   const backend = requireMuxBackend();
+
+  if (backend === "interactive-shell") {
+    throw new Error("interactive-shell backend does not support synchronous split creation; use createSurfaceSplitAsync()");
+  }
 
   if (backend === "cmux") {
     return createCmuxSplitSurface(name, direction, fromSurface).surface;
@@ -904,11 +1065,28 @@ export function createSurfaceSplit(
   return surface;
 }
 
+export async function createSurfaceSplitAsync(
+  name: string,
+  _direction: "left" | "right" | "up" | "down",
+  _fromSurface?: string,
+): Promise<string> {
+  const backend = requireMuxBackend();
+  if (backend === "interactive-shell") {
+    return createInteractiveShellSurface(name);
+  }
+  return createSurfaceSplit(name, _direction, _fromSurface);
+}
+
 /**
  * Rename the current tab/window.
  */
 export function renameCurrentTab(title: string): void {
   const backend = requireMuxBackend();
+
+  if (backend === "interactive-shell") {
+    void title;
+    return;
+  }
 
   if (backend === "cmux") {
     const surfaceId = process.env.CMUX_SURFACE_ID;
@@ -957,6 +1135,11 @@ export function renameCurrentTab(title: string): void {
  */
 export function renameWorkspace(title: string): void {
   const backend = requireMuxBackend();
+
+  if (backend === "interactive-shell") {
+    void title;
+    return;
+  }
 
   if (backend === "cmux") {
     execSync(`cmux workspace-action --action rename --title ${shellEscape(title)}`, {
@@ -1011,6 +1194,11 @@ export function renameWorkspace(title: string): void {
 export function sendCommand(surface: string, command: string): void {
   const backend = requireMuxBackend();
 
+  if (backend === "interactive-shell" || isInteractiveShellSurface(surface)) {
+    getInteractiveShellSession(surface).write(command + "\r");
+    return;
+  }
+
   if (backend === "cmux") {
     execSync(`cmux send --surface ${shellEscape(surface)} ${shellEscape(command + "\n")}`, {
       encoding: "utf8",
@@ -1037,11 +1225,20 @@ export function sendCommand(surface: string, command: string): void {
   zellijActionSync(["write", "13"], surface);
 }
 
+export async function sendCommandAsync(surface: string, command: string): Promise<void> {
+  sendCommand(surface, command);
+}
+
 /**
  * Send one Escape keypress to an active pane.
  */
 export function sendEscape(surface: string): void {
   const backend = requireMuxBackend();
+
+  if (backend === "interactive-shell" || isInteractiveShellSurface(surface)) {
+    getInteractiveShellSession(surface).write("\u001b");
+    return;
+  }
 
   if (backend === "cmux") {
     execFileSync("cmux", ["send", "--surface", surface, "\u001b"], { encoding: "utf8" });
@@ -1061,6 +1258,10 @@ export function sendEscape(surface: string): void {
   }
 
   zellijActionSync(["write", "27"], surface);
+}
+
+export async function sendEscapeAsync(surface: string): Promise<void> {
+  sendEscape(surface);
 }
 
 /**
@@ -1101,11 +1302,30 @@ export function sendLongCommand(
   return scriptPath;
 }
 
+export async function sendLongCommandAsync(
+  surface: string,
+  command: string,
+  options?: { scriptPath?: string; scriptPreamble?: string },
+): Promise<string> {
+  return sendLongCommand(surface, command, options);
+}
+
 /**
  * Read the screen contents of a pane (sync).
  */
 export function readScreen(surface: string, lines = 50): string {
   const backend = requireMuxBackend();
+
+  if (backend === "interactive-shell" || isInteractiveShellSurface(surface)) {
+    const session = getInteractiveShellSession(surface);
+    if (session.getLogSlice) {
+      return session.getLogSlice({ limit: lines, stripAnsi: true }).slice;
+    }
+    if (session.getViewportLines) {
+      return session.getViewportLines({ ansi: false }).join("\n");
+    }
+    return session.getTailLines({ lines, ansi: false }).lines.join("\n");
+  }
 
   if (backend === "cmux") {
     return execSync(`cmux read-screen --surface ${shellEscape(surface)} --lines ${lines}`, {
@@ -1150,6 +1370,11 @@ export function readScreen(surface: string, lines = 50): string {
 export async function readScreenAsync(surface: string, lines = 50): Promise<string> {
   const backend = requireMuxBackend();
 
+  if (backend === "interactive-shell" || isInteractiveShellSurface(surface)) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    return readScreen(surface, lines);
+  }
+
   if (backend === "cmux") {
     const { stdout } = await execFileAsync(
       "cmux",
@@ -1193,6 +1418,20 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
 export function closeSurface(surface: string): void {
   const backend = requireMuxBackend();
 
+  if (backend === "interactive-shell" || isInteractiveShellSurface(surface)) {
+    const session = interactiveShellSessions.get(surface);
+    if (session) {
+      // Prefer a graceful shell exit. Calling dispose() while a zigpty process is
+      // still active can abort the embedding Node process in some environments.
+      // Ctrl-C handles foreground jobs; exit closes the persistent shell once it
+      // returns to a prompt.
+      session.write("\u0003");
+      session.write("exit\r");
+      interactiveShellSessions.delete(surface);
+    }
+    return;
+  }
+
   if (backend === "cmux") {
     execSync(`cmux close-surface --surface ${shellEscape(surface)}`, {
       encoding: "utf8",
@@ -1213,6 +1452,10 @@ export function closeSurface(surface: string): void {
   }
 
   zellijActionSync(["close-pane"], surface);
+}
+
+export async function closeSurfaceAsync(surface: string): Promise<void> {
+  closeSurface(surface);
 }
 
 export interface PollResult {
